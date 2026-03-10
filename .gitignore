@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+.env
+.DS_Store
+Thumbs.db
+# Generated outputs
+alerts/
+output/
+reports/
+data/demo/*.npy
+data/demo/*.json
+data/demo/*.log

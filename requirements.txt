@@ -1,0 +1,15 @@
+numpy
+torch
+geopandas
+rasterio
+plotly
+dash
+dash-leaflet
+fastapi
+uvicorn
+scikit-learn
+xarray
+netCDF4
+reportlab
+matplotlib
+scipy
