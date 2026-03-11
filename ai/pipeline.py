@@ -7,6 +7,7 @@ Demo pipeline for AERIS:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Dict, List
 
@@ -61,11 +62,14 @@ from models.source_classifier import classify_source
 from forecast_engine import forecast_horizons
 from aeris.analysis.population_exposure import load_population_density
 from aeris.environment.wind_field import generate_wind_field
+from core.data_pipeline import fetch_live_snapshot
+from alerts.alert_engine import generate_environmental_alerts
 
 
 class DemoPipeline:
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, live_only: bool = False) -> None:
         self.data_dir = data_dir
+        self.live_only = live_only
         self.device = build_device()
         self.gas_detector = TorchModelWrapper(GasAnomalyDetector(), self.device)
         self.autoencoder = TorchModelWrapper(AutoencoderAnomaly(), self.device)
@@ -95,6 +99,35 @@ class DemoPipeline:
         aerosol = real_aod if real_aod.any() else layers["aerosol"]
         fire_smoke = layers["smoke"]
         dust = real_dust if real_dust.any() else layers["dust"]
+        fire_points = []
+        hazard_events = []
+        satellite_status = []
+        last_updated = None
+
+        live = fetch_live_snapshot(self.data_dir)
+        live_has_data = bool(live) and bool(live.get("has_live") or live.get("hazard_events") or live.get("fire_points"))
+        if live and live_has_data:
+            live_no2 = np.array(live.get("no2", []))
+            live_so2 = np.array(live.get("so2", []))
+            live_o3 = np.array(live.get("o3", []))
+            live_smoke = np.array(live.get("smoke", []))
+            if live_no2.any():
+                gas = live_no2
+            if live_so2.any():
+                so2 = live_so2
+            if live_o3.any():
+                o3 = live_o3
+            if live_smoke.any():
+                fire_smoke = live_smoke
+            fire_points = live.get("fire_points", [])
+            hazard_events = live.get("hazard_events", [])
+            satellite_status = live.get("satellite_status", [])
+            last_updated = live.get("timestamp")
+        elif self.live_only:
+            raise RuntimeError(
+                "Live data unavailable. Check API credentials or connectivity. "
+                "Disable live-only mode to allow simulation fallback."
+            )
 
         # Anomaly estimators
         gas = smooth(gas, sigma=1.0)
@@ -150,6 +183,13 @@ class DemoPipeline:
         plume["speed_kmh"] = round(plume["speed_px_per_step"] * 50, 2)  # rough pixel-to-km/h estimate
         plume.setdefault("origin", "Inferred source cell")
         wind_field = generate_wind_field(fused.shape, seed=42)
+        if live and live.get("wind"):
+            direction = float(live["wind"].get("wind_direction", 180.0))
+            speed = float(live["wind"].get("wind_speed", 10.0))
+            wind_field["direction"] = np.full(fused.shape, direction)
+            wind_field["speed"] = np.full(fused.shape, speed)
+            wind_field["u"] = np.cos(np.radians(direction)) * speed
+            wind_field["v"] = np.sin(np.radians(direction)) * speed
         wind_lat = np.linspace(-50, 70, fused.shape[0])
         wind_lon = np.linspace(-130, 140, fused.shape[1])
         wind_lat_mesh, wind_lon_mesh = np.meshgrid(wind_lat, wind_lon, indexing="ij")
@@ -169,13 +209,13 @@ class DemoPipeline:
         twin_forecast = twin.simulate(steps=24)
 
         # Hazard index and anomalies
-        hazard_score_grid = hazard_score(gas, so2, o3)
+        hazard_score_grid = hazard_score(gas, so2, o3, aerosol=aerosol, dust=dust, smoke=fire_smoke)
         hazard_idx = 100 * np.clip(
             0.35 * gas
             + 0.25 * so2
             + 0.15 * aerosol
             + 0.15 * dust
-            + 0.10 * anomaly_probability,
+            + 0.10 * fire_smoke,
             0,
             1,
         )
@@ -200,11 +240,20 @@ class DemoPipeline:
         interp_grid = interpolate(swath_points["lat"], swath_points["lon"], swath_points["no2"])
         save_interpolation(interp_grid, Path("output/interpolated_pollution_grid.npy"))
 
-        hazard_score_grid = hazard_score(gas, so2, o3)
+        hazard_score_grid = hazard_score(gas, so2, o3, aerosol=aerosol, dust=dust, smoke=fire_smoke)
         city_risks = compute_city_risk(hazard_score_grid, dust, fire_smoke, WORLD_BOUNDS, Path("output/city_risk_scores.json"))
         hotspots = top_hotspots(hazard_score_grid, top_n=5)
         population_density = load_population(Path("data/demo/population_density_world.tif"))
         exposure = population_exposure(hazard_score_grid, population_density)
+        env_alerts = generate_environmental_alerts(
+            gas,
+            so2,
+            fire_smoke,
+            anomaly_probability,
+            hazard_idx,
+            pop_grid=population_density,
+            wind_speed=float(wind_field["speed"].mean()),
+        )
         plume_paths = multi_horizon_paths(plume["trajectory"][-1]["lat"], plume["trajectory"][-1]["lon"], plume.get("heading_deg", 0), plume.get("speed_kmh", 10))
         source_attr = classify_source(gas, so2, aerosol, dust)
         # classifier returns dict; ensure compatibility if tuple
@@ -253,6 +302,7 @@ class DemoPipeline:
         )
 
         alerts = generate_alerts(gas_anom, smoke_anom, dust_anom, recon_norm)
+        combined_alerts = env_alerts + alerts
         log_alerts(alerts, self.data_dir / "alerts.log")
 
         timeline = self._build_timeline(anomaly_probability)
@@ -285,6 +335,16 @@ class DemoPipeline:
             Path("reports/environmental_report.pdf"),
         )
 
+        mode = "Satellite Data" if last_updated else "Simulation"
+        satellite_feeds = [
+            {
+                "name": s.get("name", "Source"),
+                "detail": s.get("status", "Unknown"),
+                "update": s.get("last_update", "--"),
+                "confidence": 0.85 if s.get("status") == "OK" else 0.6,
+            }
+            for s in (satellite_status or [])
+        ]
         result = {
             "meta": grid_meta,
             "gas_anomaly": gas_anom,
@@ -295,7 +355,7 @@ class DemoPipeline:
             "anomaly_probability": anomaly_probability,
             "combined_hazard": combined_hazard,
             "risk_table": risk_table,
-            "alerts": alerts,
+            "alerts": combined_alerts,
             "global_risk_index": global_index,
             "top_regions": top_regions,
             "timeline": timeline,
@@ -338,6 +398,12 @@ class DemoPipeline:
             },
             "source_ranked": source_ranked,
             "orbits": {"sentinel": orbit1, "modis": orbit2},
+            "last_updated": last_updated,
+            "mode": mode,
+            "fire_points": fire_points,
+            "hazard_events": hazard_events,
+            "satellite_status": satellite_status,
+            "satellite_feeds": satellite_feeds,
         }
 
         self._persist(result)

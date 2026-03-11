@@ -13,3 +13,5 @@ netCDF4
 reportlab
 matplotlib
 scipy
+requests
+redis

@@ -13,6 +13,30 @@ python main.py --demo --port 8050
 
 Then open http://localhost:8050.
 
+## Live data keys (optional)
+Copy `.env.example` to `.env` and fill in your keys locally. The `.env` file is gitignored.
+
+Required for live satellite feeds:
+- `NASA_FIRMS_API_KEY`
+- `OPENAQ_API_KEY`
+- `COPERNICUS_USER`
+- `COPERNICUS_PASSWORD`
+- `NOAA_AIR_QUALITY_API_KEY` (or `AIRNOW_API_KEY`)
+
+Copernicus uses OAuth token flow. You can also set:
+- `COPERNICUS_CLIENT_ID`
+- `COPERNICUS_CLIENT_SECRET`
+- `COPERNICUS_TOTP` (if 2FA enabled)
+
+Example (PowerShell):
+```powershell
+$env:NASA_FIRMS_API_KEY="your_key"
+$env:OPENAQ_API_KEY="your_key"
+$env:COPERNICUS_USER="email"
+$env:COPERNICUS_PASSWORD="password"
+$env:NOAA_AIR_QUALITY_API_KEY="your_key"
+```
+
 ## What it does
 - Ingests Sentinel-5P / Sentinel-3 / MODIS / NOAA-style rasters via NetCDF/GeoTIFF when present; caches processed layers.
 - Generates synthetic rasters for demo when real data is absent.
