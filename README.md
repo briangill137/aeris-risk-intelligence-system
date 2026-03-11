@@ -62,3 +62,6 @@ $env:NOAA_AIR_QUALITY_API_KEY="your_key"
 - Map uses OpenStreetMap tiles; add a Mapbox token in `dashboard/app.py` if desired.
 - Demo synthetic data keeps size small; replace `data/demo/*.npy` with real geospatial rasters to see real signals.
 - Forecast LSTM is illustrative; hook real temporal sequences for higher fidelity.
+
+## Release notes
+See `CHANGELOG.md`.
