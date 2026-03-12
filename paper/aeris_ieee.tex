@@ -18,11 +18,11 @@ Email: brian.gill@bgcode.tech}}
 \maketitle
 
 \begin{abstract}
-This paper presents AERIS, a research-grade atmospheric intelligence platform for global hazard detection, risk scoring, and short-term forecasting using Earth observation data. The system ingests satellite products (e.g., Sentinel-5P NO2/SO2, MODIS aerosol/smoke, NOAA dust), performs multi-layer fusion and anomaly detection, estimates population exposure, and simulates plume transport using wind-driven dispersion. AERIS exposes outputs through a mission-control style dashboard with time navigation, risk indices, and explanation panels suitable for operational decision support. This paper describes the end-to-end architecture, modeling components, and a reproducible prototype workflow designed to be extended with validated satellite datasets and field measurements.
+This paper presents AERIS, a research-grade atmospheric intelligence platform for global hazard detection, risk scoring, and short-term forecasting using Earth observation data. The system ingests satellite products (e.g., Sentinel-5P NO2/SO2, MODIS aerosol/smoke, NOAA dust), performs multi-layer fusion and anomaly detection, estimates population exposure, and simulates plume transport using wind-driven dispersion. AERIS also integrates public API feeds for continuous data collection, supports city-level intelligence summaries, and exposes a programmatic API for downstream clients. Outputs are delivered through a mission-control style dashboard with time navigation, risk indices, and explanation panels suitable for operational decision support. This paper describes the end-to-end architecture, modeling components, and a reproducible prototype workflow designed to be extended with validated satellite datasets and field measurements.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Earth observation, atmospheric hazards, air quality, anomaly detection, plume dispersion, risk forecasting, decision support
+Earth observation, atmospheric hazards, air quality, anomaly detection, plume dispersion, risk forecasting, decision support, city intelligence
 \end{IEEEkeywords}
 
 \section{Introduction}
@@ -58,7 +58,10 @@ AERIS consists of five primary layers: (1) data ingestion, (2) preprocessing and
 AERIS supports direct ingestion of NetCDF and GeoTIFF products. Sentinel-5P (NO2, SO2) gas layers, MODIS aerosol/smoke maps, and NOAA dust indices are normalized to $[0,1]$ and spatially aligned \cite{sentinel5p,modis,noaa}. Gaussian smoothing is applied to reduce noise and stabilize downstream risk metrics. In the absence of real data, the system operates in simulation mode with synthetic rasters.
 
 \section{Implementation Details}
-The prototype is implemented in Python and organized as modular components: (i) data loaders for NetCDF/GeoTIFF ingestion, (ii) geospatial preprocessing (normalization, interpolation, smoothing), (iii) anomaly detection (Z-score and isolation forest), (iv) hazard index computation, (v) plume dynamics and wind-driven advection, (vi) short-term forecasting, and (vii) visualization and alerting. The codebase is structured to allow replacement of synthetic inputs with real satellite files placed in the data directory, enabling reproducible tests across datasets and regions.
+The prototype is implemented in Python and organized as modular components: (i) data loaders for NetCDF/GeoTIFF ingestion, (ii) geospatial preprocessing (normalization, interpolation, smoothing), (iii) anomaly detection (Z-score and isolation forest), (iv) hazard index computation, (v) plume dynamics and wind-driven advection, (vi) short-term forecasting, and (vii) visualization and alerting. The codebase is structured to allow replacement of synthetic inputs with real satellite files placed in the data directory, enabling reproducible tests across datasets and regions. AERIS also includes a public-data ingestion pipeline that harmonizes API feeds into a unified event schema for training and evaluation.
+
+\section{Public Data Collection and Training}
+To improve realism and operational readiness, AERIS includes a lightweight data collection workflow that fetches public environmental events from APIs such as NASA FIRMS (active fires), OpenAQ (air quality measurements), and NOAA air quality feeds \cite{firms,openaq,noaa}. Collected events are normalized into a common JSONL format with timestamps, coordinates, source type, and intensity. A global hazard event classifier is trained on these events to support source attribution and event ranking. The pipeline is rate-limit aware, supports caching, and can be scheduled for periodic refreshes to maintain fresh samples.
 
 \section{Hazard Index and Temporal Change}
 AERIS computes a unified hazard index for situational awareness. The improved index is defined as:
@@ -91,14 +94,20 @@ AERIS models plume transport using a simplified Gaussian plume and wind-driven a
 \section{Population Exposure}
 A population exposure model combines hazard intensity with global population density (e.g., WorldPop) to estimate affected and high-risk populations \cite{worldpop}. Exposure metrics are presented alongside city-level risk scores to support public health decision-making.
 
+\section{City Intelligence and Health Guidance}
+The City Intelligence module aggregates geocoded weather conditions, wind fields, and local air chemistry to provide per-city risk summaries. It generates short-term risk forecasts, rain washout estimates, and health guidance notes for sensitive groups. Outputs are explicitly informational and not medical advice; they are intended to support situational awareness and triage during evolving events.
+
+\section{Operational Alerting and APIs}
+AERIS generates structured alerts when thresholds are exceeded or when rapid escalation is detected. Alerts include severity, confidence, affected population estimates, and forecasted arrival times. A FastAPI backend exposes live hazard data, forecasts, and alert feeds to external systems, enabling integration with downstream analytics and mission dashboards.
+
 \section{Visualization and Decision Support}
 The dashboard includes a global hazard map, time slider (\(-72h\) to \(+72h\)), wind vectors, plume trajectories, and forecast layers. An AI Hazard Analysis panel presents ranked source probabilities, confidence scores, and exposure summaries. These elements align with research-grade situational awareness requirements for agencies such as ESA.
 
 \section{Reproducibility}
-The system provides a deterministic demo mode that generates synthetic rasters when real EO files are absent. When NetCDF or GeoTIFF files are present, the pipeline automatically switches to satellite data mode and overrides simulation layers. This design supports reproducible testing while maintaining compatibility with operational EO datasets.
+The system provides a deterministic demo mode that generates synthetic rasters when real EO files are absent. When NetCDF or GeoTIFF files are present, the pipeline automatically switches to satellite data mode and overrides simulation layers. Data collection and training scripts are included to reproduce the public-data pipeline and retrain baseline models. This design supports reproducible testing while maintaining compatibility with operational EO datasets.
 
 \section{Discussion and Limitations}
-The current implementation is designed as a reproducible prototype. Performance metrics are sensitive to dataset calibration, atmospheric retrieval quality, and spatial alignment. Future work will incorporate validated EO datasets, uncertainty quantification, and cross-validation with ground truth observations.
+The current implementation is designed as a reproducible prototype. Performance metrics are sensitive to dataset calibration, atmospheric retrieval quality, and spatial alignment. Public API feeds vary in latency and coverage, which can bias training samples. Future work will incorporate validated EO datasets, uncertainty quantification, and cross-validation with ground truth observations.
 
 \section{Conclusion}
 AERIS provides a modular atmospheric intelligence pipeline that integrates satellite data ingestion, hazard analytics, plume modeling, and decision support visualization. The system is structured for operational deployment and future extension with validated Earth observation datasets.
@@ -110,6 +119,7 @@ The author thanks the EO research community for open data standards and tooling.
 \bibitem{sentinel5p} ESA, ``Sentinel-5 Precursor (Sentinel-5P),'' European Space Agency. [Online]. Available: \url{https://sentinels.copernicus.eu/web/sentinel/missions/sentinel-5p}
 \bibitem{modis} NASA, ``MODIS (Moderate Resolution Imaging Spectroradiometer),'' National Aeronautics and Space Administration. [Online]. Available: \url{https://modis.gsfc.nasa.gov/}
 \bibitem{firms} NASA, ``FIRMS: Fire Information for Resource Management System.'' [Online]. Available: \url{https://firms.modaps.eosdis.nasa.gov/}
+\bibitem{openaq} OpenAQ, ``OpenAQ: Open Air Quality Data Platform.'' [Online]. Available: \url{https://openaq.org/}
 \bibitem{noaa} NOAA, ``NOAA Aerosol and Dust Products,'' National Oceanic and Atmospheric Administration. [Online]. Available: \url{https://www.noaa.gov/}
 \bibitem{hysplit} NOAA, ``HYSPLIT: Hybrid Single-Particle Lagrangian Integrated Trajectory Model.'' [Online]. Available: \url{https://www.ready.noaa.gov/HYSPLIT.php}
 \bibitem{worldpop} WorldPop, ``Global Population Density Datasets.'' [Online]. Available: \url{https://www.worldpop.org/}

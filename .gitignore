@@ -13,3 +13,4 @@ reports/
 data/demo/*.npy
 data/demo/*.json
 data/demo/*.log
+demo_site/

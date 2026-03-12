@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 from pathlib import Path
 
 from ai.pipeline import DemoPipeline
 from core.scheduler import start_scheduler
+from core.city_intel_training import training_task
+from core.global_training import global_training_task
 from dashboard.app import run_dashboard
 
 
@@ -50,8 +53,25 @@ def run_demo(data_dir: Path, port: int, live_only: bool = False) -> None:
     def refresh() -> None:
         pipeline.run()
 
-    # Refresh live data every 5 minutes in the background.
-    start_scheduler(refresh, interval_minutes=5)
+    # Refresh live data every N minutes in the background.
+    refresh_minutes = int(os.getenv("PIPELINE_REFRESH_MIN", "5"))
+    start_scheduler(refresh, interval_minutes=refresh_minutes)
+
+    # Train city intel model on live API data periodically.
+    train_interval = int(os.getenv("CITY_INTEL_TRAIN_INTERVAL_MIN", "360"))
+
+    def train_job() -> None:
+        training_task(data_dir)
+
+    start_scheduler(train_job, interval_minutes=train_interval)
+
+    # Collect public data + retrain global hazard models.
+    global_interval = int(os.getenv("GLOBAL_TRAIN_INTERVAL_MIN", "720"))
+
+    def global_job() -> None:
+        global_training_task(data_dir)
+
+    start_scheduler(global_job, interval_minutes=global_interval)
 
     # Launch dashboard (Dash) using computed outputs
     run_dashboard(results, port=port)

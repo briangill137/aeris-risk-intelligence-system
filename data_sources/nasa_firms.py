@@ -42,6 +42,13 @@ def _normalize_intensity(values: List[float]) -> List[float]:
     return [min(v / mx, 1.0) for v in values]
 
 
+def _products() -> List[str]:
+    env = os.getenv("FIRMS_PRODUCTS")
+    if env:
+        return [p.strip() for p in env.split(",") if p.strip()]
+    return ["MODIS_NRT", "VIIRS_SNPP_NRT", "VIIRS_NOAA20_NRT"]
+
+
 def fetch_fire_events(
     bbox: str = "-180,-90,180,90",
     days: int = 1,
@@ -49,9 +56,13 @@ def fetch_fire_events(
 ) -> List[Dict]:
     def _load() -> List[Dict]:
         try:
-            modis = _fetch_csv("MODIS_NRT", bbox, days)
-            viirs = _fetch_csv("VIIRS_SNPP_NRT", bbox, days)
-            records = modis + viirs
+            days_override = int(os.getenv("FIRMS_DAYS", str(days)))
+            records: List[Dict] = []
+            for product in _products():
+                records.extend(_fetch_csv(product, bbox, days_override))
+            if not records and days_override < 3:
+                for product in _products():
+                    records.extend(_fetch_csv(product, bbox, 3))
             brightness_vals: List[float] = []
             parsed: List[Dict] = []
             for row in records:
@@ -97,4 +108,20 @@ def credentials_configured() -> bool:
     return _api_key() is not None
 
 
-__all__ = ["fetch_fire_events", "credentials_configured"]
+def debug_status(bbox: str = "-180,-90,180,90", days: int = 1) -> Dict:
+    key = _api_key()
+    if not key:
+        return {"ok": False, "error": "missing key"}
+    url = f"{BASE_URL}/{key}/MODIS_NRT/{bbox}/{days}"
+    try:
+        response = requests.get(url, timeout=DEFAULT_TIMEOUT)
+        return {
+            "ok": response.status_code < 400,
+            "status_code": response.status_code,
+            "url": response.url,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+__all__ = ["fetch_fire_events", "credentials_configured", "debug_status"]

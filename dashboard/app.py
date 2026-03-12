@@ -5,6 +5,7 @@ Glassmorphism UI with satellite layers, hazard analytics, and forecast panels.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 import json
@@ -23,6 +24,8 @@ from visualization.plots import (
     plume_trajectory_plot,
 )
 from analysis.country_risk import load_country_bounds, get_country_hazard_summary
+from core.city_intel import build_city_intel, geocode_city, save_city_report
+from core.city_intel_training import load_training_status
 
 DEFAULT_BOUNDS: Tuple[float, float, float, float] = (-130.0, -50.0, 140.0, 70.0)
 COUNTRY_GEOJSON = Path("data/geography/countries.geojson")
@@ -103,6 +106,45 @@ def _hazard_color(intensity: float) -> str:
     if intensity >= 0.4:
         return "#f5d547"
     return "#21d07a"
+
+
+def _country_centroid(bounds: Tuple[float, float, float, float]) -> Tuple[float, float]:
+    lon_min, lat_min, lon_max, lat_max = bounds
+    return (lat_min + lat_max) / 2, (lon_min + lon_max) / 2
+
+
+def _build_country_markers(country_rows: List[Dict], max_points: int = 80) -> List[dl.CircleMarker]:
+    markers: List[dl.CircleMarker] = []
+    for row in country_rows[:max_points]:
+        bounds = row.get("bounds")
+        if not bounds:
+            continue
+        lat, lon = _country_centroid(bounds)
+        score = float(row.get("hazard_score", 0.0))
+        color = _hazard_color(score / 100.0)
+        markers.append(
+            dl.CircleMarker(
+                center=[lat, lon],
+                radius=6,
+                color=color,
+                fill=True,
+                fillColor=color,
+                fillOpacity=0.7,
+                children=dl.Popup(
+                    html.Div(
+                        [
+                            html.Div(f"Country: {row.get('country')}", className="source-item"),
+                            html.Div(f"Hazard: {score:.1f}", className="source-meta"),
+                            html.Div(f"Severity: {row.get('severity', '--')}", className="source-meta"),
+                            html.Div(f"Dominant: {row.get('dominant_pollutant', '--')}", className="source-meta"),
+                            html.Div(f"Wildfires: {row.get('wildfire_detections', 0)}", className="source-meta"),
+                        ],
+                        className="analysis-meta",
+                    )
+                ),
+            )
+        )
+    return markers
 
 
 def _build_hazard_event_layer(events: List[Dict], layer_id: str = "hazard-events") -> dl.LayerGroup:
@@ -242,6 +284,70 @@ def _nearest_cell(lat: float, lon: float, grid_shape: Tuple[int, int]) -> Tuple[
     i = int((lat - lat_min) / max(lat_max - lat_min, 1e-6) * (h - 1))
     j = int((lon - lon_min) / max(lon_max - lon_min, 1e-6) * (w - 1))
     return max(0, min(h - 1, i)), max(0, min(w - 1, j))
+
+
+def _merge_city_entries(base: List[Dict], extra: List[Dict]) -> List[Dict]:
+    merged: List[Dict] = []
+    seen = set()
+    for item in base + extra:
+        name = item.get("city") or item.get("name")
+        if not name:
+            continue
+        key = name.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(
+            {
+                "city": name,
+                "lat": item.get("lat"),
+                "lon": item.get("lon"),
+            }
+        )
+    return merged
+
+
+def _build_city_rows(
+    city_entries: List[Dict],
+    hazard_index: np.ndarray,
+    gas: np.ndarray,
+    so2: np.ndarray,
+    o3: np.ndarray,
+    dust: np.ndarray,
+    smoke: np.ndarray,
+) -> List[html.Div]:
+    rows: List[html.Div] = []
+    for city in city_entries:
+        lat = city.get("lat")
+        lon = city.get("lon")
+        if lat is None or lon is None:
+            continue
+        i, j = _nearest_cell(lat, lon, gas.shape)
+        vals = {
+            "NO2": float(gas[i, j]),
+            "SO2": float(so2[i, j]),
+            "O3": float(o3[i, j]),
+            "Dust": float(dust[i, j]),
+            "Smoke": float(smoke[i, j]),
+        }
+        dominant = max(vals.items(), key=lambda x: x[1])[0]
+        composite = float(hazard_index[i, j]) if hazard_index.size else float(np.mean(list(vals.values())))
+        rows.append(
+            html.Div(
+                [
+                    html.Div(city.get("city", "City"), className="city-name"),
+                    html.Div(f"Risk {composite:.2f}", className="city-metric"),
+                    html.Div(f"NO2 {vals['NO2']:.2f}", className="city-metric"),
+                    html.Div(f"SO2 {vals['SO2']:.2f}", className="city-metric"),
+                    html.Div(f"O3 {vals['O3']:.2f}", className="city-metric"),
+                    html.Div(f"Dust {vals['Dust']:.2f}", className="city-metric"),
+                    html.Div(f"Smoke {vals['Smoke']:.2f}", className="city-metric"),
+                    html.Div(f"Dominant {dominant}", className="city-metric"),
+                ],
+                className="city-row city-wide",
+            )
+        )
+    return rows
 
 
 def _filter_points_by_bounds(points: List[List[float]], bounds: Tuple[float, float, float, float]) -> List[List[float]]:
@@ -504,21 +610,22 @@ def build_layout(data: Dict) -> html.Div:
         for item in city_ranked[:10]
     ]
 
-    hazard_heatmap = dcc.Graph(figure=heatmap("Combined Hazard Heatmap", combined), className="graph-card")
-    fused_panel = dcc.Graph(figure=heatmap("Unified Atmospheric Analysis", fused), className="graph-card")
-    hazard_index_fig = dcc.Graph(figure=heatmap("Combined Hazard Index", hazard_index_layer / 100), className="graph-card")
-    tox_panel = dcc.Graph(figure=heatmap("Atmospheric Toxicity (NO2 / SO2)", gas), className="graph-card")
-    anomaly_panel = dcc.Graph(figure=heatmap("Pollution Anomaly Map", anomaly_prob), className="graph-card")
-    smoke_panel = dcc.Graph(figure=heatmap("Wildfire Smoke Spread", smoke), className="graph-card")
-    dust_panel = dcc.Graph(figure=heatmap("Dust Storm Tracking", dust), className="graph-card")
-    aerosol_panel = dcc.Graph(figure=heatmap("Aerosol Anomaly", recon), className="graph-card")
-    twin_panel = dcc.Graph(figure=heatmap("Digital Twin Forecast (24h)", np.array(data.get("twin_forecast", combined))), className="graph-card")
+    hazard_heatmap = dcc.Graph(id="graph-hazard-heatmap", figure=heatmap("Combined Hazard Heatmap", combined), className="graph-card")
+    fused_panel = dcc.Graph(id="graph-fused", figure=heatmap("Unified Atmospheric Analysis", fused), className="graph-card")
+    hazard_index_fig = dcc.Graph(id="graph-hazard-index", figure=heatmap("Combined Hazard Index", hazard_index_layer / 100), className="graph-card")
+    tox_panel = dcc.Graph(id="graph-tox", figure=heatmap("Atmospheric Toxicity (NO2 / SO2)", gas), className="graph-card")
+    anomaly_panel = dcc.Graph(id="graph-anomaly", figure=heatmap("Pollution Anomaly Map", anomaly_prob), className="graph-card")
+    smoke_panel = dcc.Graph(id="graph-smoke", figure=heatmap("Wildfire Smoke Spread", smoke), className="graph-card")
+    dust_panel = dcc.Graph(id="graph-dust", figure=heatmap("Dust Storm Tracking", dust), className="graph-card")
+    aerosol_panel = dcc.Graph(id="graph-aerosol", figure=heatmap("Aerosol Anomaly", recon), className="graph-card")
+    twin_panel = dcc.Graph(id="graph-twin", figure=heatmap("Digital Twin Forecast (24h)", np.array(data.get("twin_forecast", combined))), className="graph-card")
     plume_fig = dcc.Graph(figure=plume_trajectory_plot(plume_info), className="graph-card")
-    forecast_fig = dcc.Graph(figure=forecast_plot(data.get("forecast", {})), className="graph-card")
-    timeline_fig = dcc.Graph(figure=timeline_plot(data.get("timeline", [])), className="graph-card")
+    forecast_fig = dcc.Graph(id="graph-forecast", figure=forecast_plot(data.get("forecast", {})), className="graph-card")
+    timeline_fig = dcc.Graph(id="graph-timeline", figure=timeline_plot(data.get("timeline", [])), className="graph-card")
     time_heatmap = dcc.Graph(id="time-heatmap", className="graph-card", figure=heatmap("Temporal View", combined))
-    risk_trend_fig = dcc.Graph(figure=trend_lines({"Global Risk": data.get("risk_trend", [])}), className="graph-card")
+    risk_trend_fig = dcc.Graph(id="graph-risk-trend", figure=trend_lines({"Global Risk": data.get("risk_trend", [])}), className="graph-card")
     trends = dcc.Graph(
+        id="graph-trends",
         figure=trend_lines(
             {
                 "Toxic Gas": np.linspace(0.3, 0.7, 40) + 0.05 * np.sin(np.linspace(0, 6, 40)),
@@ -548,6 +655,11 @@ def build_layout(data: Dict) -> html.Div:
     play_button = html.Button("Play", id="time-play", n_clicks=0, className="play-btn")
     play_state = dcc.Store(id="time-play-state", data=False)
     play_interval = dcc.Interval(id="time-interval", interval=1500, n_intervals=0, disabled=True)
+
+    try:
+        live_interval_ms = max(int(os.getenv("UI_REFRESH_MS", "3000")), 2000)
+    except ValueError:
+        live_interval_ms = 3000
 
     eta_text = "--"
     if plume_paths:
@@ -583,6 +695,7 @@ def build_layout(data: Dict) -> html.Div:
                     html.A("Forecast", href="#forecast", className="nav-link"),
                     html.A("Satellite Feeds", href="#satellite-feeds", className="nav-link"),
                     html.A("City Risk", href="#city-risk", className="nav-link"),
+                    html.A("Intel", href="#intel", className="nav-link"),
                     html.A("Reports", href="#reports", className="nav-link"),
                     html.A("API Access", href="#api-access", className="nav-link"),
                 ],
@@ -700,6 +813,12 @@ def build_layout(data: Dict) -> html.Div:
                                                 options=city_search_options,
                                                 placeholder="Quick city search",
                                                 className="city-dropdown",
+                                            ),
+                                            dcc.Input(
+                                                id="search-city-text",
+                                                type="text",
+                                                placeholder="Type any city (global)",
+                                                className="search-input",
                                             ),
                                             dcc.Input(
                                                 id="search-location",
@@ -932,6 +1051,13 @@ def build_layout(data: Dict) -> html.Div:
                         ],
                     ),
                     html.Div(
+                        className="glass countries-panel",
+                        children=[
+                            html.Div("Global Country Risk", className="panel-title"),
+                            html.Div(id="country-risk-table", className="list"),
+                        ],
+                    ),
+                    html.Div(
                         className="glass city-detail-panel",
                         children=[
                             html.Div("City Risk Detail", className="panel-title"),
@@ -1024,6 +1150,7 @@ def build_layout(data: Dict) -> html.Div:
         id="global-hazard-layer",
         children=_points_to_markers(_grid_to_heatmap_points(hazard_index_layer / 100, max_points=MAX_LAYER_POINTS), "#22c55e"),
     )
+    global_country_layer = dl.LayerGroup(id="global-country-layer", children=[])
     global_plume_layer = dl.Polyline(id="global-plume-path", positions=plume_positions, color="#ff6b6b", weight=3, opacity=0.7)
     global_wind_layer = dl.LayerGroup(
         id="global-wind-layer",
@@ -1065,6 +1192,7 @@ def build_layout(data: Dict) -> html.Div:
                             ),
                             dl.Overlay(global_hazard_layer, name="Hazard Heatmap", checked=True),
                             dl.Overlay(global_hazard_events_layer, name="Hazard Events", checked=True),
+                            dl.Overlay(global_country_layer, name="Country Risk Markers", checked=False),
                             dl.Overlay(global_wind_layer, name="Wind Vectors", checked=False),
                             dl.Overlay(global_plume_layer, name="Plume Path", checked=True),
                         ],
@@ -1107,7 +1235,112 @@ def build_layout(data: Dict) -> html.Div:
         children=[
             html.Div("City Risk Intelligence", className="panel-title"),
             html.Div("Chemical breakdown by city (NO2, SO2, O3, Dust, Smoke)", className="panel-subtitle"),
-            html.Div(city_risk_rows or [html.Div("No city data")], className="city-table"),
+            html.Div(
+                className="search-row city-search-row",
+                children=[
+                    dcc.Input(
+                        id="city-risk-query",
+                        type="text",
+                        placeholder="Add any city (global)",
+                        className="search-input",
+                    ),
+                    html.Button("Add City", id="city-risk-add", className="play-btn"),
+                ],
+            ),
+            html.Div(id="city-risk-status", className="list"),
+            html.Div(id="city-risk-table", className="city-table"),
+        ],
+    )
+
+    intel_section = html.Div(
+        className="section",
+        children=[
+            html.Div("Intel Command Center", className="panel-title"),
+            html.Div("City weather, air chemistry, and risk forecast", className="panel-subtitle"),
+            html.Div(
+                className="glass intel-panel",
+                children=[
+                    html.Div("City Intelligence Search", className="panel-title"),
+                    html.Div(
+                        className="search-row",
+                        children=[
+                            dcc.Input(
+                                id="intel-query",
+                                type="text",
+                                placeholder="Type a city name (e.g., Lahore)",
+                                className="search-input",
+                            ),
+                            html.Button("Analyze", id="intel-search-btn", className="play-btn"),
+                        ],
+                    ),
+                    html.Div(id="intel-status", className="list"),
+                    dl.Map(
+                        id="intel-map",
+                        center=[30, 70],
+                        zoom=4,
+                        preferCanvas=True,
+                        children=[
+                            dl.TileLayer(url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"),
+                            dl.LayerGroup(id="intel-marker-layer"),
+                        ],
+                        style={"height": "420px", "width": "100%", "borderRadius": "18px"},
+                    ),
+                ],
+            ),
+            html.Div(
+                className="intel-grid",
+                children=[
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Weather & Wind", className="panel-title"),
+                            html.Div(id="intel-weather", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Air Chemistry", className="panel-title"),
+                            html.Div(id="intel-chemistry", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Risk Forecast", className="panel-title"),
+                            html.Div(id="intel-forecast", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Health & Controls", className="panel-title"),
+                            html.Div(id="intel-health", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Rain Outlook", className="panel-title"),
+                            html.Div(id="intel-rain", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Wildfire Risk", className="panel-title"),
+                            html.Div(id="intel-wildfire", className="list"),
+                        ],
+                    ),
+                    html.Div(
+                        className="glass intel-card",
+                        children=[
+                            html.Div("Model Status", className="panel-title"),
+                            html.Div(id="intel-model-status", className="list"),
+                        ],
+                    ),
+                ],
+            ),
         ],
     )
 
@@ -1164,7 +1397,10 @@ def build_layout(data: Dict) -> html.Div:
             dcc.Store(id="country-bounds", data=country_bounds),
             dcc.Store(id="live-data", data=data),
             dcc.Store(id="search-filter", data={}),
-            dcc.Interval(id="live-interval", interval=5 * 60 * 1000, n_intervals=0),
+            dcc.Store(id="intel-data", data={}),
+            dcc.Store(id="city-risk-extra", data=[]),
+            dcc.Store(id="live-data-mtime", data=0),
+            dcc.Interval(id="live-interval", interval=live_interval_ms, n_intervals=0),
             navbar,
             html.Div(id="section-dashboard", children=dashboard_section),
             html.Div(id="section-global-map", children=global_map_section, style={"display": "none"}),
@@ -1172,6 +1408,7 @@ def build_layout(data: Dict) -> html.Div:
             html.Div(id="section-forecast", children=forecast_section, style={"display": "none"}),
             html.Div(id="section-satellite", children=satellite_section, style={"display": "none"}),
             html.Div(id="section-city", children=city_risk_section, style={"display": "none"}),
+            html.Div(id="section-intel", children=intel_section, style={"display": "none"}),
             html.Div(id="section-reports", children=reports_section, style={"display": "none"}),
             html.Div(id="section-api", children=api_section, style={"display": "none"}),
             dcc.Download(id="report-download"),
@@ -1195,6 +1432,7 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         Output("section-forecast", "style"),
         Output("section-satellite", "style"),
         Output("section-city", "style"),
+        Output("section-intel", "style"),
         Output("section-reports", "style"),
         Output("section-api", "style"),
         Input("url", "hash"),
@@ -1208,22 +1446,32 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
             _section_style(page, "forecast"),
             _section_style(page, "satellite-feeds"),
             _section_style(page, "city-risk"),
+            _section_style(page, "intel"),
             _section_style(page, "reports"),
             _section_style(page, "api-access"),
         )
 
     @app.callback(
         Output("live-data", "data"),
+        Output("live-data-mtime", "data"),
         Input("live-interval", "n_intervals"),
+        State("live-data-mtime", "data"),
     )
-    def refresh_live_data(_):
+    def refresh_live_data(_, last_mtime):
         path = Path("data/demo/demo_result.json")
         if not path.exists():
-            return dash.no_update
+            return dash.no_update, dash.no_update
         try:
-            return json.loads(path.read_text())
+            mtime = path.stat().st_mtime
+        except OSError:
+            return dash.no_update, dash.no_update
+        if last_mtime and mtime <= float(last_mtime):
+            return dash.no_update, dash.no_update
+        try:
+            payload = json.loads(path.read_text())
+            return payload, mtime
         except Exception:
-            return dash.no_update
+            return dash.no_update, dash.no_update
 
     @app.callback(
         Output("last-updated", "children"),
@@ -1239,15 +1487,20 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         Output("search-summary", "children"),
         Input("search-btn", "n_clicks"),
         Input("search-city", "value"),
+        State("search-city-text", "value"),
         State("search-location", "value"),
         State("search-radius", "value"),
         State("live-data", "data"),
         prevent_initial_call=True,
     )
-    def update_search_filter(_, city_name, location_value, radius_value, live_data):
+    def update_search_filter(_, city_name, city_text, location_value, radius_value, live_data):
         center = None
         if city_name and city_name in CITY_LOOKUP:
             center = CITY_LOOKUP[city_name]
+        if center is None and city_text:
+            geo = geocode_city(city_text)
+            if geo:
+                center = (geo["lat"], geo["lon"])
         if center is None:
             center = _parse_latlon(location_value)
         if center is None:
@@ -1265,6 +1518,57 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
             for e in filtered[:5]
         )
         return {"lat": center[0], "lon": center[1], "radius_km": radius}, summary
+
+    @app.callback(
+        Output("city-risk-extra", "data"),
+        Output("city-risk-status", "children"),
+        Input("city-risk-add", "n_clicks"),
+        State("city-risk-query", "value"),
+        State("city-risk-extra", "data"),
+        prevent_initial_call=True,
+    )
+    def add_city_risk(_, query, extra):
+        if not query:
+            return dash.no_update, [html.Div("Enter a city name to add.")]
+        geo = geocode_city(query)
+        if not geo:
+            return dash.no_update, [html.Div("City not found. Check spelling.")]
+        extra_list = list(extra or [])
+        extra_list.append({"city": geo["name"], "lat": geo["lat"], "lon": geo["lon"]})
+        status = [
+            html.Div(f"Added: {geo['name']}"),
+            html.Div(f"Coords: {geo['lat']:.3f}, {geo['lon']:.3f}"),
+        ]
+        return extra_list, status
+
+    @app.callback(
+        Output("city-risk-table", "children"),
+        Input("live-data", "data"),
+        Input("city-risk-extra", "data"),
+    )
+    def update_city_table(live_data, extra):
+        current = live_data or data
+        hazard_index = np.array(current.get("hazard_index_layer", current.get("combined_hazard", [[0.0]])))
+        gas = np.array(current.get("no2_layer", hazard_index))
+        so2 = np.array(current.get("so2_layer", hazard_index))
+        o3 = np.array(current.get("o3_layer", hazard_index))
+        dust = np.array(current.get("dust_anomaly", hazard_index))
+        smoke = np.array(current.get("smoke_anomaly", hazard_index))
+        base = current.get("city_risks") or current.get("risk_table") or []
+        entries = _merge_city_entries(base, extra or [])
+        rows = _build_city_rows(entries, hazard_index, gas, so2, o3, dust, smoke)
+        return rows or [html.Div("No city data")]
+
+    @app.callback(
+        Output("city-select", "options"),
+        Input("live-data", "data"),
+        Input("city-risk-extra", "data"),
+    )
+    def update_city_options(live_data, extra):
+        current = live_data or data
+        base = current.get("city_risks") or current.get("risk_table") or []
+        entries = _merge_city_entries(base, extra or [])
+        return [{"label": c.get("city", "City"), "value": c.get("city", "City")} for c in entries]
 
     @app.callback(
         Output("time-heatmap", "figure"),
@@ -1286,8 +1590,9 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         State("country-filter", "value"),
         State("country-select", "value"),
         State("country-bounds", "data"),
+        State("city-risk-extra", "data"),
     )
-    def update_time_heatmap(idx, live_data, search_filter, country_filter, country_name, bounds_data):
+    def update_time_heatmap(idx, live_data, search_filter, country_filter, country_name, bounds_data, extra_cities):
         current = live_data or data
         frames = current.get("time_frames", [])
         base_combined = np.array(current.get("combined_hazard", [[0.0]]))
@@ -1326,7 +1631,7 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
                 _points_to_markers(_filter_points_by_bounds(_grid_to_heatmap_points(base_hazard, max_points=MAX_LAYER_POINTS), bounds) if bounds else _grid_to_heatmap_points(base_hazard, max_points=MAX_LAYER_POINTS), "#22c55e"),
                 _points_to_markers(_filter_points_by_bounds(_grid_to_heatmap_points(base_chem, max_points=MAX_LAYER_POINTS), bounds) if bounds else _grid_to_heatmap_points(base_chem, max_points=MAX_LAYER_POINTS), "#a855f7"),
                 _points_to_markers(_filter_points_by_bounds(_grid_to_heatmap_points(base_combined, max_points=MAX_CLUSTER_POINTS), bounds) if bounds else _grid_to_heatmap_points(base_combined, max_points=MAX_CLUSTER_POINTS), "#5dd5ff"),
-                _build_city_markers(current.get("city_risks") or current.get("risk_table") or [], bounds),
+                _build_city_markers(_merge_city_entries(current.get("city_risks") or current.get("risk_table") or [], extra_cities or []), bounds),
                 hazard_event_markers,
             )
         idx = int(idx or 0)
@@ -1358,8 +1663,61 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
             _points_to_markers(_filter_points_by_bounds(scale_points(base_hazard), bounds) if bounds else scale_points(base_hazard), "#22c55e"),
             _points_to_markers(_filter_points_by_bounds(scale_points(base_chem), bounds) if bounds else scale_points(base_chem), "#a855f7"),
             _points_to_markers(_filter_points_by_bounds(_grid_to_heatmap_points(base_combined, max_points=MAX_CLUSTER_POINTS), bounds) if bounds else _grid_to_heatmap_points(base_combined, max_points=MAX_CLUSTER_POINTS), "#5dd5ff"),
-            _build_city_markers(current.get("city_risks") or current.get("risk_table") or [], bounds),
+            _build_city_markers(_merge_city_entries(current.get("city_risks") or current.get("risk_table") or [], extra_cities or []), bounds),
             hazard_event_markers,
+        )
+
+    @app.callback(
+        Output("graph-hazard-heatmap", "figure"),
+        Output("graph-fused", "figure"),
+        Output("graph-hazard-index", "figure"),
+        Output("graph-tox", "figure"),
+        Output("graph-anomaly", "figure"),
+        Output("graph-smoke", "figure"),
+        Output("graph-dust", "figure"),
+        Output("graph-aerosol", "figure"),
+        Output("graph-twin", "figure"),
+        Output("graph-forecast", "figure"),
+        Output("graph-timeline", "figure"),
+        Output("graph-risk-trend", "figure"),
+        Output("graph-trends", "figure"),
+        Input("live-data", "data"),
+    )
+    def refresh_graphs(live_data):
+        current = live_data or data
+        hazard_index_layer = np.array(current.get("hazard_index_layer", current.get("combined_hazard", [[0.0]])))
+        combined = np.array(current.get("combined_hazard", hazard_index_layer / 100))
+        fused = np.array(current.get("fused_layer", combined))
+        gas = np.array(current.get("no2_layer", hazard_index_layer))
+        smoke = np.array(current.get("smoke_anomaly", hazard_index_layer))
+        dust = np.array(current.get("dust_anomaly", hazard_index_layer))
+        recon = np.array(current.get("recon_anomaly", hazard_index_layer))
+        anomaly_prob = np.array(current.get("anomaly_probability", hazard_index_layer))
+        twin = np.array(current.get("twin_forecast", combined))
+        forecast = current.get("forecast", {})
+        timeline = current.get("timeline", [])
+        risk_trend = current.get("risk_trend", [])
+        trends_fig = trend_lines(
+            {
+                "Toxic Gas": risk_trend or np.linspace(0.3, 0.7, 40).tolist(),
+                "Dust": risk_trend or np.linspace(0.2, 0.6, 40).tolist(),
+                "Smoke": risk_trend or np.linspace(0.25, 0.55, 40).tolist(),
+            }
+        )
+        return (
+            heatmap("Combined Hazard Heatmap", combined),
+            heatmap("Unified Atmospheric Analysis", fused),
+            heatmap("Combined Hazard Index", hazard_index_layer / 100),
+            heatmap("Atmospheric Toxicity (NO2 / SO2)", gas),
+            heatmap("Pollution Anomaly Map", anomaly_prob),
+            heatmap("Wildfire Smoke Spread", smoke),
+            heatmap("Dust Storm Tracking", dust),
+            heatmap("Aerosol Anomaly", recon),
+            heatmap("Digital Twin Forecast (24h)", twin),
+            forecast_plot(forecast),
+            timeline_plot(timeline),
+            trend_lines({"Global Risk": risk_trend}),
+            trends_fig,
         )
 
     @app.callback(
@@ -1432,13 +1790,15 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
     @app.callback(
         Output("global-hazard-layer", "children"),
         Output("global-hazard-events", "children"),
+        Output("global-country-layer", "children"),
         Output("global-wind-layer", "children"),
         Output("global-plume-path", "positions"),
         Input("live-data", "data"),
         Input("time-slider", "value"),
         Input("search-filter", "data"),
+        State("country-bounds", "data"),
     )
-    def update_global_map(live_data, idx, search_filter):
+    def update_global_map(live_data, idx, search_filter, bounds_data):
         current = live_data or data
         hazard_idx = np.array(current.get("hazard_index_layer", current.get("combined_hazard", [[0.0]]))) / 100
         hazard_markers = _points_to_markers(
@@ -1451,6 +1811,23 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
             radius = float(search_filter.get("radius_km", 500))
             hazard_events = _filter_events_by_radius(hazard_events, center, radius)
         event_children = _build_hazard_event_layer(hazard_events, layer_id="global-hazard-events").children
+        country_bounds = bounds_data or {}
+        country_rows = []
+        if country_bounds:
+            pollutants = {
+                "NO2": np.array(current.get("no2_layer", hazard_idx)),
+                "SO2": np.array(current.get("so2_layer", hazard_idx)),
+                "O3": np.array(current.get("o3_layer", hazard_idx)),
+                "Dust": np.array(current.get("dust_anomaly", hazard_idx)),
+                "Smoke": np.array(current.get("smoke_anomaly", hazard_idx)),
+            }
+            fire_points = current.get("fire_points", [])
+            for name, bounds in country_bounds.items():
+                summary = get_country_hazard_summary(name, hazard_idx * 100, pollutants, fire_points, country_bounds)
+                summary["bounds"] = bounds
+                country_rows.append(summary)
+            country_rows.sort(key=lambda r: r.get("hazard_score", 0), reverse=True)
+        country_markers = _build_country_markers(country_rows)
         wind_field = current.get("wind_field", {})
         wind_children = [
             dl.Polyline(
@@ -1470,12 +1847,12 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         ]
         paths = current.get("plume_paths", [])
         if not paths:
-            return hazard_markers, event_children, wind_children, []
+            return hazard_markers, event_children, country_markers, wind_children, []
         total = len(paths)
         fraction = (idx or 0) / max(len(current.get("time_frames", [])) - 1, 1)
         end = max(2, int(1 + fraction * total))
         positions = [[paths[0]["lat"], paths[0]["lon"]]] + [[p["lat"], p["lon"]] for p in paths[:end]]
-        return hazard_markers, event_children, wind_children, positions
+        return hazard_markers, event_children, country_markers, wind_children, positions
 
     @app.callback(
         Output("main-map", "center"),
@@ -1530,17 +1907,53 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         ]
 
     @app.callback(
+        Output("country-risk-table", "children"),
+        Input("live-data", "data"),
+        State("country-bounds", "data"),
+    )
+    def update_country_table(live_data, bounds_data):
+        current = live_data or data
+        hazard_index = np.array(current.get("hazard_index_layer", current.get("combined_hazard", [[0.0]])))
+        pollutants = {
+            "NO2": np.array(current.get("no2_layer", hazard_index)),
+            "SO2": np.array(current.get("so2_layer", hazard_index)),
+            "O3": np.array(current.get("o3_layer", hazard_index)),
+            "Dust": np.array(current.get("dust_anomaly", hazard_index)),
+            "Smoke": np.array(current.get("smoke_anomaly", hazard_index)),
+        }
+        fire_points = current.get("fire_points", [])
+        rows = []
+        for name, bounds in (bounds_data or {}).items():
+            summary = get_country_hazard_summary(name, hazard_index, pollutants, fire_points, bounds_data or {})
+            summary["bounds"] = bounds
+            rows.append(summary)
+        rows.sort(key=lambda r: r.get("hazard_score", 0), reverse=True)
+        return [
+            html.Div(
+                f"{i+1}. {r['country']} - {r['hazard_score']} ({r['severity']}) | Dominant: {r['dominant_pollutant']}",
+                className="source-item",
+            )
+            for i, r in enumerate(rows[:20])
+        ] or [html.Div("No country data")]
+
+    @app.callback(
         Output("city-detail", "children"),
         Input("city-select", "value"),
         State("live-data", "data"),
+        State("city-risk-extra", "data"),
     )
-    def city_detail(city_name, live_data):
+    def city_detail(city_name, live_data, extra_cities):
         current = live_data or data
         city = None
         for c in current.get("city_risks") or current.get("risk_table") or []:
             if c.get("city") == city_name:
                 city = c
                 break
+        if not city:
+            for c in extra_cities or []:
+                if c.get("city") == city_name:
+                    city = c
+                    break
         if not city:
             return "No city selected."
         lat = city.get("lat")
@@ -1598,6 +2011,156 @@ def run_dashboard(data: Dict, port: int = 8050) -> None:
         if trigger_id.get("type") == "city-marker":
             return trigger_id.get("index", current)
         return current
+
+    @app.callback(
+        Output("intel-data", "data"),
+        Output("intel-status", "children"),
+        Input("intel-search-btn", "n_clicks"),
+        State("intel-query", "value"),
+        State("live-data", "data"),
+        prevent_initial_call=True,
+    )
+    def run_intel_search(_, query, live_data):
+        if not query:
+            return dash.no_update, [html.Div("Enter a city name to analyze.")]
+        current = live_data or data
+        intel = build_city_intel(query, current, use_model=True)
+        if intel.get("error"):
+            return {}, [html.Div(intel["error"])]
+        status_info = load_training_status(Path("data/demo"))
+        intel["model_status"] = status_info
+        report_path = save_city_report(intel, Path("reports"))
+        intel["report_path"] = str(report_path)
+        status = [
+            html.Div(f"Location: {intel.get('name', query)}"),
+            html.Div(f"Country: {intel.get('country', '--')}"),
+            html.Div(f"Coordinates: {intel.get('lat', 0):.3f}, {intel.get('lon', 0):.3f}"),
+            html.Div(f"Updated: {intel.get('timestamp', '--')}"),
+            html.Div(f"Report Saved: {intel.get('report_path', '--')}"),
+        ]
+        return intel, status
+
+    @app.callback(
+        Output("intel-map", "center"),
+        Output("intel-map", "zoom"),
+        Output("intel-marker-layer", "children"),
+        Output("intel-weather", "children"),
+        Output("intel-chemistry", "children"),
+        Output("intel-forecast", "children"),
+        Output("intel-health", "children"),
+        Output("intel-rain", "children"),
+        Output("intel-wildfire", "children"),
+        Output("intel-model-status", "children"),
+        Input("intel-data", "data"),
+    )
+    def update_intel_view(intel):
+        if not intel:
+            empty = [html.Div("Run a city intel search to populate this panel.")]
+            return dash.no_update, dash.no_update, [], empty, empty, empty, empty, empty, empty, empty
+        lat = intel.get("lat")
+        lon = intel.get("lon")
+        if lat is None or lon is None:
+            empty = [html.Div("Location not resolved.")]
+            return dash.no_update, dash.no_update, [], empty, empty, empty, empty, empty, empty, empty
+
+        marker = [
+            dl.Marker(
+                position=[lat, lon],
+                children=dl.Tooltip(f"{intel.get('name', 'City')}"),
+            )
+        ]
+
+        weather = intel.get("weather") or {}
+        weather_rows = [
+            html.Div(f"Temperature: {weather.get('temperature', '--')} C"),
+            html.Div(f"Wind Speed: {weather.get('wind_speed', '--')} km/h"),
+            html.Div(f"Wind Direction: {weather.get('wind_direction', '--')} deg"),
+            html.Div(f"Precip Now: {weather.get('precip_now', '--')} mm"),
+            html.Div(f"Avg Wind (24h): {weather.get('avg_wind_24h', '--')} km/h"),
+        ]
+
+        air = intel.get("air") or {}
+        air_values = air.get("values") or {}
+        chem = intel.get("chemicals") or {}
+        if air_values:
+            chem_rows = [
+                html.Div(f"NO2: {air_values.get('no2', '--')}"),
+                html.Div(f"SO2: {air_values.get('so2', '--')}"),
+                html.Div(f"O3: {air_values.get('o3', '--')}"),
+                html.Div(f"PM2.5: {air_values.get('pm25', '--')}"),
+                html.Div(f"PM10: {air_values.get('pm10', '--')}"),
+                html.Div(f"Source: {air.get('source', 'OpenAQ')}"),
+            ]
+        else:
+            chem_rows = [
+                html.Div(f"NO2 (model): {chem.get('no2', '--'):.3f}" if chem.get("no2") is not None else "NO2 (model): --"),
+                html.Div(f"SO2 (model): {chem.get('so2', '--'):.3f}" if chem.get("so2") is not None else "SO2 (model): --"),
+                html.Div(f"O3 (model): {chem.get('o3', '--'):.3f}" if chem.get("o3") is not None else "O3 (model): --"),
+                html.Div("Source: AERIS hazard layers"),
+            ]
+
+        forecast = intel.get("forecast") or {}
+        hazard_score = intel.get("hazard_score", 0)
+        hazard_level = intel.get("hazard_level", "--")
+        forecast_rows = [
+            html.Div(f"Current Risk: {hazard_score:.1f} ({hazard_level})"),
+            html.Div(f"24h Forecast: {forecast.get('risk_24h', '--')}"),
+            html.Div(f"48h Forecast: {forecast.get('risk_48h', '--')}"),
+            html.Div(f"72h Forecast: {forecast.get('risk_72h', '--')}"),
+            html.Div(f"Forecast Source: {intel.get('forecast_source', '--')}"),
+        ]
+
+        health_note = intel.get("health_note", "No guidance available.")
+        controls = intel.get("controls") or []
+        impacts = intel.get("health_impacts") or []
+        groups = intel.get("health_groups") or []
+        disclaimer = intel.get("health_disclaimer", "Informational only.")
+        health_rows = (
+            [html.Div(health_note)]
+            + [html.Div(item) for item in impacts[:3]]
+            + [html.Div(item) for item in controls[:3]]
+            + ([html.Div("Sensitive Groups:")] if groups else [])
+            + [html.Div(item) for item in groups[:3]]
+            + [html.Div(disclaimer)]
+        )
+
+        rain_prob = weather.get("rain_probability_max")
+        rain_rows = [
+            html.Div(f"Rain Chance (24h max): {rain_prob if rain_prob is not None else '--'}%"),
+            html.Div(f"Rain Hours (24h): {weather.get('rain_hours', '--')}"),
+            html.Div(f"Expected Rain (24h): {weather.get('rain_mm', '--')} mm"),
+            html.Div(f"Estimated Washout: {forecast.get('washout_percent', '--')}%"),
+        ]
+
+        wildfire = intel.get("wildfire_risk") or {}
+        wildfire_rows = [
+            html.Div(f"Risk: {wildfire.get('risk_score', '--')} ({wildfire.get('risk_level', '--')})"),
+            html.Div(
+                f"Drivers: {', '.join(wildfire.get('drivers', [])) if wildfire.get('drivers') else '--'}"
+            ),
+        ]
+
+        model_status = intel.get("model_status") or {}
+        status_label = "Training" if model_status.get("last_train", "--") == "--" else "Trained"
+        model_rows = [
+            html.Div(f"Status: {status_label}"),
+            html.Div(f"Last Trained: {model_status.get('last_train', '--')}"),
+            html.Div(f"Samples: {model_status.get('samples', '--')}"),
+            html.Div(f"Features: {len(model_status.get('features', []))}"),
+        ]
+
+        return (
+            [lat, lon],
+            7,
+            marker,
+            weather_rows,
+            chem_rows,
+            forecast_rows,
+            health_rows,
+            rain_rows,
+            wildfire_rows,
+            model_rows,
+        )
 
     @app.callback(
         Output("report-download", "data"),

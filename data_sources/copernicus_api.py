@@ -17,11 +17,14 @@ import requests
 
 CATALOG_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
 TOKEN_URL = "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token"
-DEFAULT_TIMEOUT = 30
+DEFAULT_TIMEOUT = int(os.getenv("COPERNICUS_TIMEOUT", "20"))
 _TOKEN_CACHE: dict = {}
+_DISABLED = os.getenv("COPERNICUS_DISABLED", "").lower() in {"1", "true", "yes"}
 
 
 def _auth() -> Optional[tuple[str, str]]:
+    if _DISABLED:
+        return None
     user = os.getenv("COPERNICUS_USER")
     password = os.getenv("COPERNICUS_PASSWORD")
     if not user or not password:
@@ -37,6 +40,8 @@ def _token_auth_headers() -> Optional[Dict[str, str]]:
 
 
 def _get_access_token() -> Optional[str]:
+    if _DISABLED:
+        return None
     cached = _TOKEN_CACHE.get("token")
     expiry = _TOKEN_CACHE.get("expires_at")
     if cached and expiry and datetime.now(timezone.utc) < expiry:
@@ -168,7 +173,29 @@ def fetch_ozone_data(out_dir: Path) -> Dict:
 
 
 def credentials_configured() -> bool:
+    if _DISABLED:
+        return False
     return _auth() is not None or (os.getenv("COPERNICUS_CLIENT_ID") and os.getenv("COPERNICUS_CLIENT_SECRET"))
+
+
+def debug_status() -> Dict:
+    headers = _token_auth_headers()
+    if not headers:
+        return {"ok": False, "error": "token unavailable"}
+    query = {
+        "$filter": "contains(Name,'S5P')",
+        "$orderby": "ContentDate/Start desc",
+        "$top": "1",
+    }
+    try:
+        response = requests.get(CATALOG_URL, params=query, headers=headers, timeout=DEFAULT_TIMEOUT)
+        return {
+            "ok": response.status_code < 400,
+            "status_code": response.status_code,
+            "url": response.url,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 __all__ = [
@@ -176,4 +203,5 @@ __all__ = [
     "fetch_so2_data",
     "fetch_ozone_data",
     "credentials_configured",
+    "debug_status",
 ]
